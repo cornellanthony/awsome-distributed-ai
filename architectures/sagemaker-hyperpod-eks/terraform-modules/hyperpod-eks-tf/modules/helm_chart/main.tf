@@ -7,14 +7,45 @@ locals {
 }
 
 resource "null_resource" "git_checkout" {
+  triggers = {
+    revision = local.revision
+  }
+
   provisioner "local-exec" {
     command = <<-EOT
+      set -e
       cd /tmp/helm-repo
       git reset --hard HEAD
       git clean -fd
       git checkout ${local.revision}
     EOT
   }
+}
+
+# The gpu-operator subchart is a wrapper whose NVIDIA chart dependency is not vendored in the
+# repo. dependency_update on the helm_release only resolves the top-level chart, so fetch the
+# nested dependency first (mirrors the HyperPod CloudFormation Helm custom resource).
+resource "null_resource" "gpu_operator_dependency_update" {
+  triggers = {
+    revision = local.revision
+  }
+
+  provisioner "local-exec" {
+    command = <<-EOT
+      set -e
+      GPU_OPERATOR_PATH=/tmp/helm-repo/${var.helm_repo_path}/charts/gpu-operator
+      if [ -d "$GPU_OPERATOR_PATH" ]; then
+        helm dependency update "$GPU_OPERATOR_PATH"
+      else
+        echo "Warning: $GPU_OPERATOR_PATH not found, skipping gpu-operator dependency update"
+      fi
+    EOT
+  }
+
+  depends_on = [
+    null_resource.add_helm_repos,
+    null_resource.git_checkout
+  ]
 }
 
 resource "null_resource" "add_helm_repos" {
@@ -80,6 +111,10 @@ resource "helm_release" "hyperpod" {
       value = data.aws_region.current.region
     },
     {
+      name  = "hyperpod-kubernetes-resource-monitor.region",
+      value = data.aws_region.current.region
+    },
+    {
       name  = "deep-health-check.enabled"
       value = var.enable_deep_health_check
     },
@@ -98,7 +133,8 @@ resource "helm_release" "hyperpod" {
   ]
   depends_on = [
     null_resource.add_helm_repos,
-    null_resource.git_checkout
+    null_resource.git_checkout,
+    null_resource.gpu_operator_dependency_update
   ]
 }
 
